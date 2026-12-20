@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "trees": [
+    {
+      "name": "root",
+      "directory": "."
+    }
+  ]
+}

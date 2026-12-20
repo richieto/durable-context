@@ -97,3 +97,9 @@ packages/reference-docs/    npm: reference-docs
 ```bash
 npm test --workspaces
 ```
+
+## Dependency maintenance
+
+Routine version updates use curated maintenance PRs. Daily read-only security
+audits cover every independent dependency tree; GitHub vulnerability alerts stay
+enabled. See [dependency maintenance](docs/DEPENDENCY_MAINTENANCE.md).
