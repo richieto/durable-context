@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 
 const severityRank = { info: 0, low: 1, moderate: 2, high: 3, critical: 4 };
 const json = (path) => JSON.parse(readFileSync(path, 'utf8'));
-const fingerprint = (f) => JSON.stringify([f.tree, f.mode, f.package, f.advisory, f.node]);
+const fingerprint = (f) => JSON.stringify([f.tree, f.mode, f.package, f.advisories, f.nodes]);
 const hash = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
 const ensure = (condition, message) => { if (!condition) throw new Error(message); };
 
@@ -35,31 +35,43 @@ export function parseAudit({ status, stdout, error, signal }) {
   return report;
 }
 
-export function findingsFrom(report, tree, mode) {
+export function findingsFrom(report, tree, mode, packages) {
   const findings = [];
   for (const [name, record] of Object.entries(report.vulnerabilities)) {
     ensure(Object.hasOwn(severityRank, record.severity), `Unknown severity for ${name}`);
     ensure(Array.isArray(record.nodes) && record.nodes.length && Array.isArray(record.via) && record.via.length, `Missing advisory/path data for ${name}`);
-    for (const via of record.via) {
-      const advisory = typeof via === 'string' ? `dependency:${via}` : via.url ?? (Number.isInteger(via.source) ? `npm:${via.source}` : null);
-      ensure(advisory && (typeof via === 'string' || Object.hasOwn(severityRank, via.severity)), `Invalid advisory for ${name}`);
-      const severity = typeof via === 'string' ? record.severity : via.severity;
-      // Preserve the more severe package classification for indirect effects.
-      const effective = severityRank[record.severity] > severityRank[severity] ? record.severity : severity;
-      for (const node of record.nodes) {
-        ensure(typeof node === 'string' && node.startsWith('node_modules/'), `Invalid dependency path for ${name}`);
-        findings.push({ tree, mode, package: name, advisory, node, severity: effective });
-      }
-    }
+    // npm reports advisories and affected instances as separate package-wide
+    // lists. Preserve that aggregate; do not invent advisory/path pairings or
+    // attribute an indirect edge to a particular instance without evidence.
+    let severity = record.severity;
+    const advisories = record.via.map((via) => {
+      if (typeof via === 'string') return { dependency: via };
+      const url = via?.url ?? (Number.isInteger(via?.source) ? `npm:${via.source}` : null);
+      ensure(url && typeof via.range === 'string' && Object.hasOwn(severityRank, via.severity), `Invalid advisory for ${name}`);
+      if (severityRank[via.severity] > severityRank[severity]) severity = via.severity;
+      return { url, range: via.range, severity: via.severity };
+    }).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+    const nodes = record.nodes.map((path) => {
+      const parts = typeof path === 'string' ? path.split('/') : [];
+      ensure(parts.length && !isAbsolute(path) && !path.includes('\\') && !/^[a-z]:/i.test(path) && parts.every((part) => part && part !== '.' && part !== '..'), `Invalid dependency path for ${name}`);
+      const locked = packages?.[path];
+      ensure(locked && typeof locked === 'object', `Audit path missing from lockfile: ${path}`);
+      const version = locked.version ?? (locked.link ? packages[locked.resolved]?.version : null) ?? null;
+      return { path, version };
+    }).sort((a, b) => a.path.localeCompare(b.path));
+    findings.push({ tree, mode, package: name, advisories, nodes, severity });
   }
   return findings;
 }
 
-export function evaluateFindings(findings, known) {
+export function evaluateFindings(findings, known, completedReports = []) {
   const baseline = new Map();
   for (const entry of known) {
     ensure(entry.mode === 'full' && severityRank[entry.severity] <= severityRank.moderate, 'Baselines may only record low/moderate development-tool findings');
-    for (const key of ['tree', 'package', 'advisory', 'node']) ensure(typeof entry[key] === 'string' && entry[key].length && !entry[key].includes('*'), 'Baseline entries must use exact paths and advisories');
+    for (const key of ['tree', 'package']) ensure(typeof entry[key] === 'string' && entry[key].length && !entry[key].includes('*'), 'Baseline entries must use exact paths and advisories');
+    ensure(Array.isArray(entry.advisories) && entry.advisories.length && Array.isArray(entry.nodes) && entry.nodes.length, 'Baseline entries require exact package aggregates');
+    for (const advisory of entry.advisories) ensure((typeof advisory.dependency === 'string' && advisory.dependency.length && !advisory.dependency.includes('*')) || (typeof advisory.url === 'string' && advisory.url.length && !advisory.url.includes('*') && typeof advisory.range === 'string' && Object.hasOwn(severityRank, advisory.severity)), 'Baseline entries require exact advisories');
+    for (const node of entry.nodes) ensure(typeof node.path === 'string' && node.path.length && !node.path.includes('*') && (node.version === null || typeof node.version === 'string'), 'Baseline entries require exact locked paths and versions');
     ensure(!baseline.has(fingerprint(entry)), 'Duplicate baseline finding');
     baseline.set(fingerprint(entry), entry);
   }
@@ -67,8 +79,9 @@ export function evaluateFindings(findings, known) {
     const previous = baseline.get(fingerprint(finding));
     return finding.mode === 'production' || severityRank[finding.severity] >= severityRank.high || !previous || severityRank[finding.severity] > severityRank[previous.severity];
   });
-  const active = new Set(findings.map(fingerprint));
-  return { unexpected, resolved: known.filter((entry) => !active.has(fingerprint(entry))) };
+  const active = new Set(findings.map((finding) => JSON.stringify([finding.tree, finding.mode, finding.package])));
+  const completed = new Set(completedReports.map((report) => JSON.stringify([report.tree, report.mode])));
+  return { unexpected, resolved: known.filter((entry) => completed.has(JSON.stringify([entry.tree, entry.mode])) && !active.has(JSON.stringify([entry.tree, entry.mode, entry.package]))) };
 }
 
 export function verifyCoverage(config, manifests, locks, workspaceManifests = []) {
@@ -112,56 +125,88 @@ function executeNpm(args, cwd) {
   });
 }
 
-export function runAudit(root, output) {
+export function verifyLockManifest(manifest, locked, label) {
+  ensure(locked && typeof locked === 'object', `Missing lockfile manifest snapshot: ${label}`);
+  for (const type of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+    const entries = (value) => Object.entries(value ?? {}).sort(([a], [b]) => a.localeCompare(b));
+    ensure(JSON.stringify(entries(manifest[type])) === JSON.stringify(entries(locked[type])), `Stale lockfile ${type}: ${label}`);
+  }
+}
+
+export function runAudit(root, output, npm = executeNpm) {
   mkdirSync(output, { recursive: true });
-  const config = json(join(root, '.github/dependency-audit.json'));
-  const baseline = json(join(root, '.github/dependency-audit-baseline.json'));
-  ensure(baseline.schemaVersion === 1 && Array.isArray(baseline.knownFindings) && baseline.tracker, 'Invalid reviewed baseline');
-  const files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', 'package.json', '**/package.json', 'package-lock.json', '**/package-lock.json'], { cwd: root, encoding: 'utf8' }).split('\0').filter((file) => file && existsSync(join(root, file)));
-  const unique = [...new Set(files)];
-  const manifests = unique.filter((file) => file.endsWith('package.json')).map((path) => ({ path, manifest: json(join(root, path)) }));
-  const locks = unique.filter((file) => file.endsWith('package-lock.json'));
-  const workspaceManifests = locks.flatMap((file) => {
-    const directory = dirname(file);
-    return Object.keys(json(join(root, file)).packages ?? {}).filter((entry) => entry && !entry.split('/').includes('node_modules')).map((entry) => join(directory, entry, 'package.json'));
-  });
-  const coverage = verifyCoverage(config, manifests, locks, workspaceManifests);
-  const before = new Map(locks.map((file) => [file, hash(join(root, file))]));
-  const reports = [], findings = [];
-  const summary = { checkedAt: new Date().toISOString(), dependencyFree: coverage.dependencyFree, reports, errors: [] };
+  let baseline = { knownFindings: [], tracker: 'Baseline validation incomplete' };
+  let baselineValid = false;
+  let dependencyFree = false;
+  const before = new Map(), reports = [], findings = [];
+  const summary = { checkedAt: new Date().toISOString(), dependencyFree, reports, errors: [] };
+  const error = (label, cause) => summary.errors.push(`${label}: ${cause.message}`);
   const audit = (name, directory, mode) => {
-    const raw = executeNpm(['audit', '--package-lock-only', '--json', ...(mode === 'production' ? ['--omit=dev'] : [])], directory);
-    writeFileSync(join(output, `${name}-${mode}.json`), raw.stdout || '{}');
-    const report = parseAudit(raw);
-    findings.push(...findingsFrom(report, name, mode));
-    reports.push({ tree: name, mode, counts: report.metadata.vulnerabilities });
-    if (report.metadata.vulnerabilities.high + report.metadata.vulnerabilities.critical > 0) summary.errors.push(`${name}/${mode}: high/critical findings cannot be baselined`);
+    try {
+      const raw = npm(['audit', '--package-lock-only', '--json', '--include=prod', '--include=optional', '--include=peer', ...(mode === 'production' ? ['--omit=dev'] : ['--include=dev'])], directory);
+      writeFileSync(join(output, `${name}-${mode}.json`), raw.stdout || '{}');
+      const report = parseAudit(raw);
+      const parsed = findingsFrom(report, name, mode, json(join(directory, 'package-lock.json')).packages);
+      findings.push(...parsed);
+      reports.push({ tree: name, mode, counts: report.metadata.vulnerabilities });
+    } catch (cause) { error(`${name}/${mode}`, cause); }
   };
   try {
-    if (!coverage.dependencyFree) {
+    const config = json(join(root, '.github/dependency-audit.json'));
+    const reviewed = json(join(root, '.github/dependency-audit-baseline.json'));
+    ensure(reviewed && reviewed.schemaVersion === 1 && Array.isArray(reviewed.knownFindings) && typeof reviewed.tracker === 'string' && reviewed.tracker.length, 'Invalid reviewed baseline');
+    evaluateFindings([], reviewed.knownFindings); // Validate before producing any audit results.
+    baseline = reviewed; baselineValid = true;
+    const files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', 'package.json', '**/package.json', 'package-lock.json', '**/package-lock.json'], { cwd: root, encoding: 'utf8' }).split('\0').filter((file) => file && existsSync(join(root, file)));
+    const unique = [...new Set(files)];
+    const manifests = unique.filter((file) => file.endsWith('package.json')).map((path) => ({ path, manifest: json(join(root, path)) }));
+    const locks = unique.filter((file) => file.endsWith('package-lock.json'));
+    const workspaceManifests = [];
+    for (const file of locks) {
+      before.set(file, hash(join(root, file)));
+      const packages = json(join(root, file)).packages;
+      ensure(packages && typeof packages === 'object' && !Array.isArray(packages), `Invalid lockfile packages: ${file}`);
+      ensure(Object.hasOwn(packages, ''), `Missing lockfile root manifest snapshot: ${file}`);
+      for (const [entry, locked] of Object.entries(packages)) {
+        if (entry.split('/').includes('node_modules')) continue;
+        const path = join(dirname(file), entry, 'package.json');
+        const declared = manifests.find((manifest) => manifest.path === path);
+        if (declared) verifyLockManifest(declared.manifest, locked, `${file} -> ${path}`);
+        if (entry) workspaceManifests.push(path);
+      }
+    }
+    const coverage = verifyCoverage(config, manifests, locks, workspaceManifests);
+    dependencyFree = coverage.dependencyFree;
+    summary.dependencyFree = dependencyFree;
+    if (!dependencyFree) {
       for (const tree of config.trees) {
         audit(tree.name, resolve(root, tree.directory), 'full');
         audit(tree.name, resolve(root, tree.directory), 'production');
       }
     }
     if (config.deploymentCli) {
-      const version = cliVersionFrom(readFileSync(join(root, config.deploymentCli.workflow), 'utf8'));
-      const directory = mkdtempSync(join(tmpdir(), 'deployment-cli-audit-'));
+      let directory;
       try {
+        const version = cliVersionFrom(readFileSync(join(root, config.deploymentCli.workflow), 'utf8'));
+        directory = mkdtempSync(join(tmpdir(), 'deployment-cli-audit-'));
         writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: 'deployment-cli-audit', private: true, dependencies: { 'firebase-tools': version } }));
-        const install = executeNpm(['install', '--ignore-scripts', '--no-audit', '--no-fund'], directory);
+        const install = npm(['install', '--ignore-scripts', '--no-audit', '--no-fund'], directory);
         writeFileSync(join(output, 'deployment-cli-install.log'), `${install.stdout ?? ''}${install.stderr ?? ''}`);
         ensure(install.status === 0 && !install.error && !install.signal, `Pinned deployment CLI inspection install failed (${install.status})`);
         summary.deploymentCliVersion = version;
         audit('deployment-cli', directory, 'full');
-      } finally { rmSync(directory, { recursive: true, force: true }); }
+      } catch (cause) { error('deployment-cli/setup', cause); }
+      finally { if (directory) rmSync(directory, { recursive: true, force: true }); }
     }
-  } catch (error) { summary.errors.push(error.message); }
-  for (const [file, digest] of before) if (hash(join(root, file)) !== digest) summary.errors.push(`Audit mutated lockfile: ${file}`);
-  const result = evaluateFindings(findings, baseline.knownFindings);
+  } catch (cause) { error('setup/coverage', cause); }
+  for (const [file, digest] of before) {
+    try { ensure(hash(join(root, file)) === digest, `Audit mutated lockfile: ${file}`); }
+    catch (cause) { error('lock integrity', cause); }
+  }
+  const result = baselineValid ? evaluateFindings(findings, baseline.knownFindings, reports) : { unexpected: [], resolved: [] };
   Object.assign(summary, result);
   writeFileSync(join(output, 'summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
-  const lines = ['## Dependency security audit', '', '| Tree | Mode | Total | High/critical |', '| --- | --- | ---: | ---: |', ...reports.map((r) => `| ${r.tree} | ${r.mode} | ${r.counts.total} | ${r.counts.high + r.counts.critical} |`), '', `New/escalated findings: **${result.unexpected.length}**. Resolved baseline entries: **${result.resolved.length}**. Audit errors: **${summary.errors.length}**.`, '', `Known exact advisory/path exceptions: ${baseline.tracker}.`, coverage.dependencyFree ? 'No external npm dependencies are declared; lockfile audit is not applicable.' : '', ...summary.errors.map((error) => `- Audit error: ${error.replaceAll('\n', ' ')}`), ...result.unexpected.map((f) => `- ${f.severity}: ${f.tree}/${f.mode} ${f.package} ${f.advisory} (${f.node})`), ''];
+  const lines = ['## Dependency security audit', '', '| Tree | Mode | Total | High/critical |', '| --- | --- | ---: | ---: |', ...reports.map((r) => `| ${r.tree} | ${r.mode} | ${r.counts.total} | ${r.counts.high + r.counts.critical} |`), '', `New/escalated findings: **${result.unexpected.length}**. Resolved baseline entries in completed audits: **${result.resolved.length}**. Audit errors: **${summary.errors.length}**.`, '', `Known exact advisory/path exceptions: ${baseline.tracker}.`, dependencyFree ? 'No external npm dependencies are declared; lockfile audit is not applicable.' : '', ...summary.errors.map((message) => `- Audit error: ${message.replaceAll('\n', ' ')}`), ...result.unexpected.map((f) => `- ${f.severity}: ${f.tree}/${f.mode} ${f.package} ${JSON.stringify(f.advisories)} (${f.nodes.map((node) => `${node.path}@${node.version ?? 'workspace'}`).join(', ')})`), ''];
   writeFileSync(join(output, 'summary.md'), lines.join('\n'));
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n'));
   console.log(JSON.stringify({ output, reports, newFindings: result.unexpected.length, resolved: result.resolved.length, errors: summary.errors }, null, 2));

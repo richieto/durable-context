@@ -26,15 +26,19 @@ executing their lifecycle scripts.
 
 ## Findings and baselines
 
-[The baseline](../.github/dependency-audit-baseline.json) records only reviewed,
-exact advisory/package/dependency-path exceptions under [#136](https://github.com/richieto/norguez-tri/issues/136). It is not an
-exception for an entire package, vulnerability count, severity or production tree.
-This dependency-free repository has no baseline exceptions. High/critical,
-production, newly introduced or escalated findings fail. Registry/command/report
-errors and missing independent-tree coverage also fail; a failed audit is never
-reported as a clean result. Resolved exceptions are reported for baseline cleanup.
+[The baseline](../.github/dependency-audit-baseline.json) records reviewed package
+aggregates under [#136](https://github.com/richieto/norguez-tri/issues/136): the
+exact npm advisory/dependency-edge list, advisory ranges, affected paths and
+locked versions. npm reports these lists at package scope; the audit does not
+invent per-instance advisory assignments. Any aggregate change requires review;
+there are no whole-package, count-based or production exceptions.
+This dependency-free repository has no baseline exceptions. High/critical and
+production findings, changed aggregates, stale manifests/locks and registry or
+reporting errors fail. Full mode explicitly includes development dependencies.
+Only a completed tree/mode audit can establish resolution, and an active package
+with changed evidence is never described as resolved.
 
-Artifacts contain full npm JSON reports and `summary.json`/`summary.md`, retained
+Setup and coverage failures also retain error summaries. Artifacts contain full npm JSON reports and `summary.json`/`summary.md`, retained
 for 30 days. Every run also writes the summary to GitHub Actions. A failure should
 be triaged against #136 and the source lock before updating any exception. Shrink
 the baseline when fixes land; adding an external dependency requires a committed
