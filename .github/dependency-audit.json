@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "trees": [
+    {
+      "name": "root",
+      "directory": "."
+    }
+  ],
+  "npmVersion": "11.12.1"
+}
