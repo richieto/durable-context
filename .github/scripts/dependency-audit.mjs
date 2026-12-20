@@ -1,5 +1,5 @@
-import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { resolve, dirname, join, isAbsolute, posix } from 'node:path';
+import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, realpathSync, accessSync, constants } from 'node:fs';
+import { resolve, dirname, join, isAbsolute, posix, delimiter, relative, sep, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawnSync, execFileSync } from 'node:child_process';
@@ -64,10 +64,53 @@ export function findingsFrom(report, tree, mode, packages) {
   return findings;
 }
 
+export function productionPaths(packages) {
+  const reached = new Set(), queue = [];
+  const visit = (path) => {
+    if (reached.has(path)) return;
+    const node = packages[path];
+    ensure(node, `Missing production lock node: ${path}`);
+    reached.add(path);
+    if (node.link) {
+      const target = posix.normalize(node.resolved);
+      ensure(!posix.isAbsolute(target) && !target.split('/').includes('..'), `External production workspace link: ${path}`);
+      visit(target);
+    } else queue.push(path);
+  };
+  const dependency = (from, name) => {
+    let directory = from;
+    while (true) {
+      if (posix.basename(directory) !== 'node_modules') {
+        const path = posix.join(directory, 'node_modules', name);
+        if (Object.hasOwn(packages, path)) return path;
+      }
+      if (!directory || directory === '.') return null;
+      const parent = posix.dirname(directory); directory = parent === '.' ? '' : parent;
+    }
+  };
+  // Each project/workspace is a production entry point. Follow declared edges,
+  // not npm's cached dev/optional flags, which can be stale after lock merges.
+  for (const path of Object.keys(packages)) if (!path.split('/').includes('node_modules')) visit(path);
+  for (let index = 0; index < queue.length; index++) {
+    const path = queue[index], node = packages[path];
+    for (const name of Object.keys({ ...node.dependencies, ...node.optionalDependencies })) {
+      const target = dependency(path, name);
+      if (target) visit(target);
+      else ensure(Object.hasOwn(node.optionalDependencies ?? {}, name), `Missing required production dependency ${name} from ${path || 'root'}`);
+    }
+    // Existing legacy-peer policy may intentionally leave peers uninstalled.
+    // Any peer actually present is reachable, regardless of its cached flags.
+    for (const name of Object.keys(node.peerDependencies ?? {})) {
+      const target = dependency(path, name); if (target) visit(target);
+    }
+  }
+  return reached;
+}
+
 export function evaluateFindings(findings, known, completedReports = []) {
   const baseline = new Map();
   for (const entry of known) {
-    ensure(entry.mode === 'full' && severityRank[entry.severity] <= severityRank.moderate, 'Baselines may only record low/moderate development-tool findings');
+    ensure(entry.mode === 'full' && !entry.productionReachable && severityRank[entry.severity] <= severityRank.moderate, 'Baselines may only record low/moderate development-tool findings');
     for (const key of ['tree', 'package']) ensure(typeof entry[key] === 'string' && entry[key].length && !entry[key].includes('*'), 'Baseline entries must use exact paths and advisories');
     ensure(Array.isArray(entry.advisories) && entry.advisories.length && Array.isArray(entry.nodes) && entry.nodes.length, 'Baseline entries require exact package aggregates');
     for (const advisory of entry.advisories) ensure((typeof advisory.dependency === 'string' && advisory.dependency.length && !advisory.dependency.includes('*')) || (typeof advisory.url === 'string' && advisory.url.length && !advisory.url.includes('*') && typeof advisory.range === 'string' && Object.hasOwn(severityRank, advisory.severity)), 'Baseline entries require exact advisories');
@@ -77,7 +120,7 @@ export function evaluateFindings(findings, known, completedReports = []) {
   }
   const unexpected = findings.filter((finding) => {
     const previous = baseline.get(fingerprint(finding));
-    return finding.mode === 'production' || severityRank[finding.severity] >= severityRank.high || !previous || severityRank[finding.severity] > severityRank[previous.severity];
+    return finding.mode === 'production' || finding.productionReachable || severityRank[finding.severity] >= severityRank.high || !previous || severityRank[finding.severity] > severityRank[previous.severity];
   });
   const active = new Set(findings.map((finding) => JSON.stringify([finding.tree, finding.mode, finding.package])));
   const completed = new Set(completedReports.map((report) => JSON.stringify([report.tree, report.mode])));
@@ -141,6 +184,26 @@ function executeNpm(args, cwd) {
   });
 }
 
+export function workspaceManifestsFor(root, manifest) {
+  const patterns = Array.isArray(manifest.workspaces) ? manifest.workspaces : manifest.workspaces?.packages;
+  if (!patterns?.length) return [];
+  let cli;
+  if (process.platform === 'win32') cli = npmInvocation().prefix[0];
+  else {
+    const selected = (process.env.PATH ?? '').split(delimiter).map((directory) => join(directory, 'npm')).find((file) => {
+      try { accessSync(file, constants.X_OK); return true; } catch { return false; }
+    });
+    ensure(selected, 'Cannot locate the selected npm for workspace discovery');
+    cli = realpathSync(selected);
+    ensure(basename(cli) === 'npm-cli.js', 'Workspace discovery requires the selected npm JavaScript CLI');
+  }
+  // Use npm's own workspace glob/membership semantics from the selected pin.
+  // This reads manifests only, without loading project code or installing it.
+  const script = `const {createRequire}=require('node:module'); const fs=require('node:fs'); const path=require('node:path'); const loaded=createRequire(process.argv[1])('@npmcli/map-workspaces'); const map=loaded.default??loaded; const root=process.argv[2]; map({cwd:root,pkg:JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8'))}).then(result=>process.stdout.write(JSON.stringify([...result.values()]))).catch(error=>{console.error(error.message);process.exitCode=1;});`;
+  const paths = JSON.parse(execFileSync(process.execPath, ['-e', script, cli, root], { encoding: 'utf8', timeout: 15_000, maxBuffer: 1024 * 1024 }));
+  return paths.map((directory) => posix.join(relative(root, directory).split(sep).join('/'), 'package.json')).sort();
+}
+
 export function verifyNpmScope(config) {
   ensure(Array.isArray(config.workspace) && config.workspace.length === 0 && config.workspaces == null, 'npm workspace/workspaces filtering must be unset for a complete audit');
 }
@@ -176,12 +239,17 @@ export function runAudit(root, output, npm = executeNpm) {
     }
     return scopes.get(directory);
   };
-  const audit = (name, directory, mode) => {
+  const audit = (name, directory, mode, tooling = false) => {
     try {
       const raw = npm(['audit', '--package-lock-only', '--json', '--include=prod', '--include=optional', '--include=peer', ...(mode === 'production' ? ['--omit=dev'] : ['--include=dev']), '--offline=false', ...scope(directory)], directory);
       writeFileSync(join(output, `${name}-${mode}.json`), raw.stdout || '{}');
       const report = parseAudit(raw);
-      const parsed = findingsFrom(report, name, mode, json(join(directory, 'package-lock.json')).packages);
+      const packages = json(join(directory, 'package-lock.json')).packages;
+      const parsed = findingsFrom(report, name, mode, packages);
+      if (!tooling && parsed.length) {
+        const reachable = productionPaths(packages);
+        for (const finding of parsed) if (finding.nodes.some((node) => reachable.has(node.path))) finding.productionReachable = true;
+      }
       findings.push(...parsed);
       reports.push({ tree: name, mode, counts: report.metadata.vulnerabilities });
     } catch (cause) { error(`${name}/${mode}`, cause); }
@@ -199,6 +267,8 @@ export function runAudit(root, output, npm = executeNpm) {
     const workspaceManifests = [];
     for (const file of locks) {
       before.set(file, hash(join(root, file)));
+      const owner = manifests.find((manifest) => manifest.path === manifestPathForLock(file, ''));
+      const activeWorkspaces = owner ? workspaceManifestsFor(join(root, dirname(file)), owner.manifest).map((path) => posix.join(posix.dirname(file), path)) : [];
       const packages = json(join(root, file)).packages;
       ensure(packages && typeof packages === 'object' && !Array.isArray(packages), `Invalid lockfile packages: ${file}`);
       ensure(Object.hasOwn(packages, ''), `Missing lockfile root manifest snapshot: ${file}`);
@@ -207,7 +277,7 @@ export function runAudit(root, output, npm = executeNpm) {
         const path = manifestPathForLock(file, entry);
         const declared = manifests.find((manifest) => manifest.path === path);
         if (declared) verifyLockManifest(declared.manifest, locked, `${file} -> ${path}`);
-        if (entry) workspaceManifests.push(path);
+        if (entry && activeWorkspaces.includes(path)) workspaceManifests.push(path);
       }
     }
     const coverage = verifyCoverage(config, manifests, locks, workspaceManifests);
@@ -238,7 +308,7 @@ export function runAudit(root, output, npm = executeNpm) {
         writeFileSync(join(output, 'deployment-cli-install.log'), `${install.stdout ?? ''}${install.stderr ?? ''}`);
         ensure(install.status === 0 && !install.error && !install.signal, `Pinned deployment CLI inspection install failed (${install.status})`);
         summary.deploymentCliVersion = version;
-        audit('deployment-cli', directory, 'full');
+        audit('deployment-cli', directory, 'full', true);
       } catch (cause) { error('deployment-cli/setup', cause); }
       finally { if (directory) rmSync(directory, { recursive: true, force: true }); }
     }
@@ -250,7 +320,7 @@ export function runAudit(root, output, npm = executeNpm) {
   const result = baselineValid ? evaluateFindings(findings, baseline.knownFindings, reports) : { unexpected: [], resolved: [] };
   Object.assign(summary, result);
   writeFileSync(join(output, 'summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
-  const lines = ['## Dependency security audit', '', '| Tree | Mode | Total | High/critical |', '| --- | --- | ---: | ---: |', ...reports.map((r) => `| ${r.tree} | ${r.mode} | ${r.counts.total} | ${r.counts.high + r.counts.critical} |`), '', `New/escalated findings: **${result.unexpected.length}**. Resolved baseline entries in completed audits: **${result.resolved.length}**. Audit errors: **${summary.errors.length}**.`, '', `Known exact advisory/path exceptions: ${baseline.tracker}.`, dependencyFree ? 'No external npm dependencies are declared; lockfile audit is not applicable.' : '', ...summary.errors.map((message) => `- Audit error: ${message.replaceAll('\n', ' ')}`), ...result.unexpected.map((f) => `- ${f.severity}: ${f.tree}/${f.mode} ${f.package} ${JSON.stringify(f.advisories)} (${f.nodes.map((node) => `${node.path}@${node.version ?? 'workspace'}`).join(', ')})`), ''];
+  const lines = ['## Dependency security audit', '', '| Tree | Mode | Total | High/critical |', '| --- | --- | ---: | ---: |', ...reports.map((r) => `| ${r.tree} | ${r.mode} | ${r.counts.total} | ${r.counts.high + r.counts.critical} |`), '', `New/escalated findings: **${result.unexpected.length}**. Resolved baseline entries in completed audits: **${result.resolved.length}**. Audit errors: **${summary.errors.length}**.`, '', `Known exact advisory/path exceptions: ${baseline.tracker}.`, dependencyFree ? 'No external npm dependencies are declared; lockfile audit is not applicable.' : '', ...summary.errors.map((message) => `- Audit error: ${message.replaceAll('\n', ' ')}`), ...result.unexpected.map((f) => `- ${f.productionReachable ? 'production-reachable ' : ''}${f.severity}: ${f.tree}/${f.mode} ${f.package} ${JSON.stringify(f.advisories)} (${f.nodes.map((node) => `${node.path}@${node.version ?? 'workspace'}`).join(', ')})`), ''];
   writeFileSync(join(output, 'summary.md'), lines.join('\n'));
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n'));
   console.log(JSON.stringify({ output, reports, newFindings: result.unexpected.length, resolved: result.resolved.length, errors: summary.errors }, null, 2));

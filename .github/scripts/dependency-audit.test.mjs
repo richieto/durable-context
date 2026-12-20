@@ -4,7 +4,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { parseAudit, findingsFrom, evaluateFindings, verifyCoverage, cliVersionFrom, verifyLockManifest, runAudit, verifyNpmScope, manifestPathForLock, npmInvocation } from './dependency-audit.mjs';
+import { parseAudit, findingsFrom, evaluateFindings, verifyCoverage, cliVersionFrom, verifyLockManifest, runAudit, verifyNpmScope, manifestPathForLock, npmInvocation, productionPaths, workspaceManifestsFor } from './dependency-audit.mjs';
 
 const finding = { tree: 'root', mode: 'full', package: 'glob', advisories: [{ url: 'https://github.com/advisories/GHSA-known', range: '<2.0.0', severity: 'moderate' }], nodes: [{ path: 'node_modules/parent/node_modules/glob', version: '1.0.0' }], severity: 'moderate' };
 const packages = { [finding.nodes[0].path]: { version: '1.0.0' } };
@@ -363,4 +363,103 @@ test('the selected npm launcher executes on the actual host', () => {
   const version = execFileSync(invocation.command, [...invocation.prefix, '--version'], { encoding: 'utf8', timeout: 15_000 }).trim();
   assert.match(version, /^\d+\.\d+\.\d+$/);
   if (process.env.AUDIT_EXPECTED_NPM) assert.equal(version, process.env.AUDIT_EXPECTED_NPM);
+});
+
+
+test('production reachability follows declarations despite stale dev flags', () => {
+  const reached = productionPaths({
+    '': { dependencies: { parent: '1.0.0' } },
+    'node_modules/parent': { version: '1.0.0', dev: true, dependencies: { glob: '1.0.0' } },
+    'node_modules/parent/node_modules/glob': { version: '1.0.0', dev: true },
+  });
+  assert.ok(reached.has('node_modules/parent')); assert.ok(reached.has('node_modules/parent/node_modules/glob'));
+});
+
+test('production traversal handles workspace links, peers, optional edges and development exclusions', () => {
+  const reached = productionPaths({
+    '': { devDependencies: { development: '1' } },
+    'apps/web': { dependencies: { local: '*' }, optionalDependencies: { unavailable: '1' } },
+    'node_modules/local': { link: true, resolved: 'packages/local' },
+    'packages/local': { dependencies: { runtime: '1' }, devDependencies: { development: '1' } },
+    'node_modules/runtime': { version: '1', peerDependencies: { peer: '1', missing: '1' } },
+    'node_modules/peer': { version: '1', dev: true },
+    'node_modules/development': { version: '1', dev: true },
+  });
+  for (const path of ['apps/web', 'node_modules/local', 'packages/local', 'node_modules/runtime', 'node_modules/peer']) assert.ok(reached.has(path));
+  assert.ok(!reached.has('node_modules/development'));
+});
+
+test('production traversal rejects missing required nodes while tolerating absent optional nodes', () => {
+  assert.throws(() => productionPaths({ '': { dependencies: { absent: '1' } } }), /Missing required/);
+  assert.deepEqual([...productionPaths({ '': { optionalDependencies: { absent: '1' } } })], ['']);
+});
+
+test('a clean production report cannot hide a baselined finding behind a stale dev flag', () => {
+  fixture({
+    'package.json': { name: 'fixture', dependencies: { parent: '1.0.0' } },
+    'package-lock.json': { lockfileVersion: 3, packages: {
+      '': { name: 'fixture', dependencies: { parent: '1.0.0' } },
+      'node_modules/parent': { version: '1.0.0', dependencies: { glob: '1.0.0' } },
+      [finding.nodes[0].path]: { version: '1.0.0', dev: true },
+    } },
+  }, (directory, output) => {
+    assert.equal(runAudit(directory, output, (args) => args[0] === 'audit' && !args.includes('--omit=dev') ? { status: 1, stdout: JSON.stringify(report) } : clean), false);
+    const summary = JSON.parse(readFileSync(join(output, 'summary.json')));
+    assert.equal(summary.errors.length, 0); assert.equal(summary.unexpected.length, 1);
+    assert.equal(summary.unexpected[0].productionReachable, true);
+  });
+});
+
+test('production-reachable findings cannot be accepted as development baselines', () => {
+  const runtime = { ...finding, productionReachable: true };
+  assert.deepEqual(evaluateFindings([runtime], [finding]).unexpected, [runtime]);
+  assert.throws(() => evaluateFindings([], [runtime]), /Baselines/);
+});
+
+
+test('a project tree cannot acquire tooling exemptions by using the deployment-cli name', () => {
+  const runtimeFinding = { ...finding, tree: 'deployment-cli' };
+  fixture({
+    'package.json': { name: 'fixture', dependencies: { parent: '1.0.0' } },
+    'package-lock.json': { lockfileVersion: 3, packages: {
+      '': { name: 'fixture', dependencies: { parent: '1.0.0' } },
+      'node_modules/parent': { version: '1.0.0', dependencies: { glob: '1.0.0' } },
+      [finding.nodes[0].path]: { version: '1.0.0', dev: true },
+    } },
+    '.github/dependency-audit.json': { ...config, trees: [{ name: 'deployment-cli', directory: '.' }] },
+    '.github/dependency-audit-baseline.json': { schemaVersion: 1, tracker: '#136', knownFindings: [runtimeFinding] },
+  }, (directory, output) => {
+    assert.equal(runAudit(directory, output, (args) => args[0] === 'audit' && !args.includes('--omit=dev') ? { status: 1, stdout: JSON.stringify(report) } : clean), false);
+    assert.equal(JSON.parse(readFileSync(join(output, 'summary.json'))).unexpected[0].productionReachable, true);
+    assert.match(readFileSync(join(output, 'summary.md'), 'utf8'), /production-reachable/);
+  });
+});
+
+
+test('workspace membership comes from current npm discovery, not stale lock entries', () => {
+  fixture({
+    'package.json': { name: 'fixture', workspaces: ['apps/*'] },
+    'apps/web/package.json': { name: 'web' },
+    'packages/removed/package.json': { name: 'removed' },
+  }, (directory) => {
+    assert.deepEqual(workspaceManifestsFor(directory, { workspaces: ['apps/*'] }), ['apps/web/package.json']);
+  });
+});
+
+test('removing workspace membership from both snapshots cannot hide an independent manifest', () => {
+  fixture({
+    'package.json': { name: 'fixture', workspaces: ['apps/*'] },
+    'apps/web/package.json': { name: 'web' },
+    'packages/removed/package.json': { name: 'removed' },
+    'package-lock.json': { lockfileVersion: 3, packages: {
+      '': { name: 'fixture', workspaces: ['apps/*'] },
+      'apps/web': { name: 'web' },
+      'packages/removed': { name: 'removed' },
+    } },
+  }, (directory, output) => {
+    let called = false;
+    assert.equal(runAudit(directory, output, () => { called = true; return clean; }), false);
+    assert.equal(called, false);
+    assert.match(JSON.parse(readFileSync(join(output, 'summary.json'))).errors[0], /not covered.*packages\/removed/);
+  });
 });

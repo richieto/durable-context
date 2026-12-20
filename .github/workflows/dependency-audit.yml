@@ -47,10 +47,16 @@ jobs:
         with:
           node-version: "24"
           check-latest: true
+      - id: npm
+        timeout-minutes: 3
+        name: Select pinned npm
+        run: npm install --global npm@11.12.1 --ignore-scripts --no-audit --no-fund
       - id: policy_tests
         timeout-minutes: 2
         name: Test audit policy
         run: node --test .github/scripts/dependency-audit.test.mjs
+        env:
+          AUDIT_EXPECTED_NPM: "11.12.1"
       - id: audit
         timeout-minutes: 16
         name: Audit all dependency trees
@@ -82,7 +88,7 @@ jobs:
           NODE
         env:
           AUDIT_OUTPUT_DIR: ${{ runner.temp }}/dependency-audit
-          AUDIT_STEP_OUTCOMES: checkout=${{ steps.checkout.outcome }}, node=${{ steps.node.outcome }}, npm=not-required, tests=${{ steps.policy_tests.outcome }}, audit=${{ steps.audit.outcome }}
+          AUDIT_STEP_OUTCOMES: checkout=${{ steps.checkout.outcome }}, node=${{ steps.node.outcome }}, npm=${{ steps.npm.outcome }}, tests=${{ steps.policy_tests.outcome }}, audit=${{ steps.audit.outcome }}
       - name: Upload audit evidence
         timeout-minutes: 2
         if: always()
@@ -112,10 +118,18 @@ jobs:
         with:
           node-version: "24"
           check-latest: true
+      - id: npm
+        timeout-minutes: 3
+        name: Select pinned npm
+        run: |
+          npm install --global npm@11.12.1 --ignore-scripts --no-audit --no-fund
+          npm prefix --global >> "$GITHUB_PATH"
       - id: policy_tests
         timeout-minutes: 2
         name: Test audit policy
         run: node --test .github/scripts/dependency-audit.test.mjs
+        env:
+          AUDIT_EXPECTED_NPM: "11.12.1"
       - id: audit
         timeout-minutes: 16
         name: Audit all dependency trees
@@ -147,7 +161,7 @@ jobs:
           NODE
         env:
           AUDIT_OUTPUT_DIR: ${{ runner.temp }}/dependency-audit
-          AUDIT_STEP_OUTCOMES: checkout=${{ steps.checkout.outcome }}, node=${{ steps.node.outcome }}, npm=not-required, tests=${{ steps.policy_tests.outcome }}, audit=${{ steps.audit.outcome }}
+          AUDIT_STEP_OUTCOMES: checkout=${{ steps.checkout.outcome }}, node=${{ steps.node.outcome }}, npm=${{ steps.npm.outcome }}, tests=${{ steps.policy_tests.outcome }}, audit=${{ steps.audit.outcome }}
       - name: Upload audit evidence
         timeout-minutes: 2
         if: always()

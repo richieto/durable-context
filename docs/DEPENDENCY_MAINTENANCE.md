@@ -34,8 +34,13 @@ dependencies or executing lifecycle scripts. Functions keeps strict peer checks.
 aggregates under [#136](https://github.com/richieto/norguez-tri/issues/136): the
 exact npm advisory/dependency-edge list, advisory ranges, affected paths and
 locked versions. npm reports these lists at package scope; the audit does not
-invent per-instance advisory assignments. Any aggregate change requires review;
-there are no whole-package, count-based or production exceptions.
+invent per-instance advisory assignments. Current workspace membership is discovered with the selected npm’s own
+workspace resolver, so stale lock entries cannot cover removed workspaces.
+Any aggregate change requires review;
+there are no whole-package, count-based or production exceptions. Project
+findings reachable from declared runtime/workspace dependencies are rejected
+even when stale lockfile `dev` flags would hide them from the production report.
+The isolated deployment-CLI tree remains tooling, not a project runtime.
 This dependency-free repository has no baseline exceptions. High/critical and
 production findings, changed aggregates, stale manifests/locks and registry or
 reporting errors fail. Full mode explicitly includes development dependencies. Audits force online
@@ -62,3 +67,14 @@ node .github/scripts/dependency-audit.mjs
 Local reports go to a temporary directory, or `AUDIT_OUTPUT_DIR` when set. Keep
 available-version review and supported-major pilots in the maintenance tracker;
 the scheduled job reports security drift and never creates routine version PRs.
+
+## Approved policy and settings verification
+
+The owner approved replacing routine version PRs with curated maintenance and
+security audits, with no vulnerability exceptions in this dependency-free repository. This accepts no production or
+high/critical finding; the baseline records the exact reviewed evidence.
+
+Repository settings were independently checked at `2026-12-20T10:00:04.583477+00:00`: `GET /repos/richieto/durable-context/vulnerability-alerts` returned **HTTP 204**
+(alerts enabled). Automatic security-update PRs remain disabled, preserving their
+existing setting. This is dated verification; recheck these separate GitHub
+settings when creating a clone or changing repository security policy.
