@@ -21,8 +21,10 @@ project dependencies. Normal install/build/audit/deploy gates remain unchanged.
 | --- | --- | --- |
 | root/workspaces | Repository manifests | Verify dependency-free; require a lock before new dependencies |
 
-The audit reads committed lockfiles without installing project dependencies or
-executing their lifecycle scripts.
+The audit first validates each committed graph with `npm ci --dry-run
+--ignore-scripts`, then reads the lock for security findings. The dry-run checks
+required edges, versions and workspace links without installing project
+dependencies or executing lifecycle scripts. Functions keeps strict peer checks.
 
 ## Findings and baselines
 
@@ -34,11 +36,15 @@ invent per-instance advisory assignments. Any aggregate change requires review;
 there are no whole-package, count-based or production exceptions.
 This dependency-free repository has no baseline exceptions. High/critical and
 production findings, changed aggregates, stale manifests/locks and registry or
-reporting errors fail. Full mode explicitly includes development dependencies.
+reporting errors fail. Full mode explicitly includes development dependencies. Audits force online
+advisory requests and explicit root/workspace coverage; effective npm workspace
+filters are rejected instead of silently narrowing coverage.
 Only a completed tree/mode audit can establish resolution, and an active package
 with changed evidence is never described as resolved.
 
-Setup and coverage failures also retain error summaries. Artifacts contain full npm JSON reports and `summary.json`/`summary.md`, retained
+Setup and coverage failures also retain error summaries. An always-running
+fallback records incomplete setup/test runs without invoking an unverified npm. Artifacts contain all normalized findings (including accepted aggregates and
+locked versions), graph-check logs, full npm JSON reports and `summary.json`/`summary.md`, retained
 for 30 days. Every run also writes the summary to GitHub Actions. A failure should
 be triaged against #136 and the source lock before updating any exception. Shrink
 the baseline when fixes land; adding an external dependency requires a committed

@@ -120,13 +120,18 @@ export function cliVersionFrom(workflow) {
 
 function executeNpm(args, cwd) {
   return spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', args, {
-    cwd, encoding: 'utf8', timeout: 300_000, maxBuffer: 20 * 1024 * 1024,
+    cwd, encoding: 'utf8', timeout: args[0] === 'config' ? 15_000 : 120_000, maxBuffer: 20 * 1024 * 1024,
     env: { ...process.env, npm_config_update_notifier: 'false' },
   });
 }
 
+export function verifyNpmScope(config) {
+  ensure(Array.isArray(config.workspace) && config.workspace.length === 0 && config.workspaces == null, 'npm workspace/workspaces filtering must be unset for a complete audit');
+}
+
 export function verifyLockManifest(manifest, locked, label) {
   ensure(locked && typeof locked === 'object', `Missing lockfile manifest snapshot: ${label}`);
+  ensure(JSON.stringify(manifest.workspaces ?? []) === JSON.stringify(locked.workspaces ?? []), `Stale lockfile workspaces: ${label}`);
   for (const type of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
     const entries = (value) => Object.entries(value ?? {}).sort(([a], [b]) => a.localeCompare(b));
     ensure(JSON.stringify(entries(manifest[type])) === JSON.stringify(entries(locked[type])), `Stale lockfile ${type}: ${label}`);
@@ -139,11 +144,25 @@ export function runAudit(root, output, npm = executeNpm) {
   let baselineValid = false;
   let dependencyFree = false;
   const before = new Map(), reports = [], findings = [];
-  const summary = { checkedAt: new Date().toISOString(), dependencyFree, reports, errors: [] };
+  const summary = { checkedAt: new Date().toISOString(), dependencyFree, reports, findings, errors: [] };
   const error = (label, cause) => summary.errors.push(`${label}: ${cause.message}`);
+  const scopes = new Map();
+  const scope = (directory) => {
+    if (!scopes.has(directory)) {
+      const raw = npm(['config', 'list', '--json'], directory);
+      // Do not persist or print the complete npm configuration: it can contain
+      // registry credentials. Retain only a generic scope error if rejected.
+      ensure(raw.status === 0 && !raw.error && !raw.signal, 'Cannot verify effective npm workspace scope');
+      verifyNpmScope(JSON.parse(raw.stdout));
+      const manifest = json(join(directory, 'package.json'));
+      const workspaces = Array.isArray(manifest.workspaces) ? manifest.workspaces : manifest.workspaces?.packages;
+      scopes.set(directory, workspaces?.length ? ['--workspaces=true', '--include-workspace-root=true'] : ['--workspaces=false']);
+    }
+    return scopes.get(directory);
+  };
   const audit = (name, directory, mode) => {
     try {
-      const raw = npm(['audit', '--package-lock-only', '--json', '--include=prod', '--include=optional', '--include=peer', ...(mode === 'production' ? ['--omit=dev'] : ['--include=dev'])], directory);
+      const raw = npm(['audit', '--package-lock-only', '--json', '--include=prod', '--include=optional', '--include=peer', ...(mode === 'production' ? ['--omit=dev'] : ['--include=dev']), '--offline=false', ...scope(directory)], directory);
       writeFileSync(join(output, `${name}-${mode}.json`), raw.stdout || '{}');
       const report = parseAudit(raw);
       const parsed = findingsFrom(report, name, mode, json(join(directory, 'package-lock.json')).packages);
@@ -180,8 +199,17 @@ export function runAudit(root, output, npm = executeNpm) {
     summary.dependencyFree = dependencyFree;
     if (!dependencyFree) {
       for (const tree of config.trees) {
-        audit(tree.name, resolve(root, tree.directory), 'full');
-        audit(tree.name, resolve(root, tree.directory), 'production');
+        const directory = resolve(root, tree.directory);
+        try {
+          // npm's own graph/semver/workspace validation catches missing nodes and
+          // mismatched versions that a matching manifest snapshot alone cannot.
+          // Dry-run leaves node_modules untouched; scripts are explicitly off.
+          const check = npm(['ci', '--dry-run', '--ignore-scripts', '--no-audit', '--no-fund', '--json', '--include=prod', '--include=dev', '--include=optional', '--include=peer', ...(tree.directory === 'functions' ? ['--legacy-peer-deps=false'] : []), '--offline=false', ...scope(directory)], directory);
+          writeFileSync(join(output, `${tree.name}-graph-check.log`), `${check.stdout ?? ''}${check.stderr ?? ''}`);
+          ensure(check.status === 0 && !check.error && !check.signal, `Lock graph validation failed (${check.status}); see ${tree.name}-graph-check.log`);
+        } catch (cause) { error(`${tree.name}/graph`, cause); continue; }
+        audit(tree.name, directory, 'full');
+        audit(tree.name, directory, 'production');
       }
     }
     if (config.deploymentCli) {
@@ -190,7 +218,7 @@ export function runAudit(root, output, npm = executeNpm) {
         const version = cliVersionFrom(readFileSync(join(root, config.deploymentCli.workflow), 'utf8'));
         directory = mkdtempSync(join(tmpdir(), 'deployment-cli-audit-'));
         writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: 'deployment-cli-audit', private: true, dependencies: { 'firebase-tools': version } }));
-        const install = npm(['install', '--ignore-scripts', '--no-audit', '--no-fund'], directory);
+        const install = npm(['install', '--ignore-scripts', '--no-audit', '--no-fund', '--offline=false', ...scope(directory)], directory);
         writeFileSync(join(output, 'deployment-cli-install.log'), `${install.stdout ?? ''}${install.stderr ?? ''}`);
         ensure(install.status === 0 && !install.error && !install.signal, `Pinned deployment CLI inspection install failed (${install.status})`);
         summary.deploymentCliVersion = version;

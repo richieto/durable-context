@@ -4,7 +4,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { parseAudit, findingsFrom, evaluateFindings, verifyCoverage, cliVersionFrom, verifyLockManifest, runAudit } from './dependency-audit.mjs';
+import { parseAudit, findingsFrom, evaluateFindings, verifyCoverage, cliVersionFrom, verifyLockManifest, runAudit, verifyNpmScope } from './dependency-audit.mjs';
 
 const finding = { tree: 'root', mode: 'full', package: 'glob', advisories: [{ url: 'https://github.com/advisories/GHSA-known', range: '<2.0.0', severity: 'moderate' }], nodes: [{ path: 'node_modules/parent/node_modules/glob', version: '1.0.0' }], severity: 'moderate' };
 const packages = { [finding.nodes[0].path]: { version: '1.0.0' } };
@@ -134,7 +134,7 @@ test('failed and skipped tree/mode pairs cannot establish baseline resolution', 
   assert.deepEqual(evaluateFindings([], [finding], [{ tree: 'root', mode: 'full' }]).resolved, [finding]);
 });
 
-const clean = { status: 0, stdout: JSON.stringify({ metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, total: 0 } }, vulnerabilities: {} }) };
+const clean = { status: 0, stdout: JSON.stringify({ workspace: [], workspaces: null, metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, total: 0 } }, vulnerabilities: {} }) };
 function fixture(extra, callback) {
   const directory = mkdtempSync(join(tmpdir(), 'audit-policy-test-'));
   const previousSummary = process.env.GITHUB_STEP_SUMMARY;
@@ -186,10 +186,10 @@ test('a failed root audit preserves exceptions and still audits production', () 
     const calls = [];
     assert.equal(runAudit(directory, output, (args) => {
       calls.push(args);
-      return args.includes('--omit=dev') ? clean : { status: 1, stdout: JSON.stringify({ error: { code: 'EAI_AGAIN' } }) };
+      return ['config', 'ci'].includes(args[0]) || args.includes('--omit=dev') ? clean : { status: 1, stdout: JSON.stringify({ error: { code: 'EAI_AGAIN' } }) };
     }), false);
     const summary = JSON.parse(readFileSync(join(output, 'summary.json')));
-    assert.equal(calls.length, 2); assert.equal(summary.reports.length, 1);
+    assert.equal(calls.length, 4); assert.equal(summary.reports.length, 1);
     assert.equal(summary.reports[0].mode, 'production'); assert.deepEqual(summary.resolved, []);
   });
 });
@@ -246,7 +246,7 @@ test('changed locked versions or advisory ranges require new baseline review', (
 
 test('full and production audits explicitly choose included dependency types', () => {
   fixture({}, (directory, output) => {
-    const calls = []; runAudit(directory, output, (args) => { calls.push(args); return clean; });
+    const calls = []; runAudit(directory, output, (args) => { if (args[0] === 'audit') calls.push(args); return clean; });
     assert.ok(calls[0].includes('--include=dev')); assert.ok(!calls[0].includes('--omit=dev'));
     assert.ok(calls[1].includes('--omit=dev')); assert.ok(!calls[1].includes('--include=dev'));
     for (const args of calls) for (const type of ['prod', 'peer', 'optional']) assert.ok(args.includes('--include=' + type));
@@ -258,4 +258,80 @@ test('an active package with a changed aggregate is new evidence, not a resolved
   const changed = { ...finding, advisories: [{ ...finding.advisories[0], range: '<3.0.0' }] };
   const result = evaluateFindings([changed], [finding], [{ tree: 'root', mode: 'full' }]);
   assert.deepEqual(result.unexpected, [changed]); assert.deepEqual(result.resolved, []);
+});
+
+
+test('workspace membership declarations must match the owning lock snapshot', () => {
+  const manifest = { workspaces: ['apps/*', 'packages/*'] };
+  verifyLockManifest(manifest, structuredClone(manifest), 'root');
+  for (const changed of [{}, { workspaces: ['apps/*'] }, { workspaces: ['apps/*', 'packages/*', 'tools/*'] }]) {
+    assert.throws(() => verifyLockManifest(changed, manifest, 'root'), /Stale lockfile workspaces/);
+  }
+});
+
+test('workspace membership drift fails before auditing with retained error evidence', () => {
+  fixture({
+    'package.json': { name: 'fixture', workspaces: ['apps/*'] },
+    'package-lock.json': { lockfileVersion: 3, packages: { '': { name: 'fixture', workspaces: ['apps/*', 'packages/*'] } } },
+  }, (directory, output) => {
+    let called = false;
+    assert.equal(runAudit(directory, output, () => { called = true; return clean; }), false);
+    assert.equal(called, false);
+    const summary = JSON.parse(readFileSync(join(output, 'summary.json')));
+    assert.match(summary.errors[0], /Stale lockfile workspaces/); assert.deepEqual(summary.resolved, []);
+  });
+});
+
+
+test('an incomplete locked graph cannot yield a successful or resolved audit', () => {
+  fixture({}, (directory, output) => {
+    const calls = [];
+    assert.equal(runAudit(directory, output, (args) => { if (args[0] === 'config') return clean; calls.push(args); return { status: 1, stdout: 'missing locked dependency' }; }), false);
+    const summary = JSON.parse(readFileSync(join(output, 'summary.json')));
+    assert.equal(calls.length, 1); assert.equal(calls[0][0], 'ci');
+    assert.ok(calls[0].includes('--dry-run')); assert.ok(calls[0].includes('--ignore-scripts'));
+    assert.match(summary.errors[0], /Lock graph validation failed/);
+    assert.deepEqual(summary.reports, []); assert.deepEqual(summary.resolved, []);
+  });
+});
+
+test('retained summary includes accepted normalized findings and their locked versions', () => {
+  fixture({ 'package-lock.json': { lockfileVersion: 3, packages: { '': { name: 'fixture' }, ...packages } } }, (directory, output) => {
+    assert.equal(runAudit(directory, output, (args) => args[0] === 'audit' && !args.includes('--omit=dev') ? { status: 1, stdout: JSON.stringify(report) } : clean), true);
+    const summary = JSON.parse(readFileSync(join(output, 'summary.json')));
+    assert.deepEqual(summary.findings, [finding]); assert.deepEqual(summary.unexpected, []);
+    assert.equal(summary.findings[0].nodes[0].version, '1.0.0');
+  });
+});
+
+
+test('workspace selectors and disabled-workspace settings cannot silently narrow an audit', () => {
+  verifyNpmScope({ workspace: [], workspaces: null });
+  for (const config of [{ workspace: ['apps/web'], workspaces: null }, { workspace: [], workspaces: false }, { workspace: [], workspaces: true }, {}]) {
+    assert.throws(() => verifyNpmScope(config), /filtering/);
+  }
+});
+
+test('effective workspace filtering prevents a complete or resolved report', () => {
+  fixture({}, (directory, output) => {
+    assert.equal(runAudit(directory, output, () => ({ status: 0, stdout: JSON.stringify({ workspace: ['apps/web'], workspaces: null }) })), false);
+    const summary = JSON.parse(readFileSync(join(output, 'summary.json')));
+    assert.match(summary.errors[0], /filtering/); assert.deepEqual(summary.reports, []); assert.deepEqual(summary.resolved, []);
+  });
+});
+
+test('online audits explicitly cover standalone trees or every workspace plus the root', () => {
+  for (const workspaces of [undefined, ['apps/*']]) {
+    fixture({
+      'package.json': { name: 'fixture', workspaces },
+      'package-lock.json': { lockfileVersion: 3, packages: { '': { name: 'fixture', workspaces } } },
+    }, (directory, output) => {
+      const calls = []; runAudit(directory, output, (args) => { calls.push(args); return clean; });
+      for (const args of calls.filter((args) => args[0] !== 'config')) {
+        assert.ok(args.includes('--offline=false'));
+        assert.ok(args.includes(workspaces ? '--workspaces=true' : '--workspaces=false'));
+        if (workspaces) assert.ok(args.includes('--include-workspace-root=true'));
+      }
+    });
+  }
 });
