@@ -4,7 +4,7 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { parseAudit, findingsFrom, evaluateFindings, verifyCoverage, cliVersionFrom, verifyLockManifest, runAudit, verifyNpmScope } from './dependency-audit.mjs';
+import { parseAudit, findingsFrom, evaluateFindings, verifyCoverage, cliVersionFrom, verifyLockManifest, runAudit, verifyNpmScope, manifestPathForLock, npmInvocation } from './dependency-audit.mjs';
 
 const finding = { tree: 'root', mode: 'full', package: 'glob', advisories: [{ url: 'https://github.com/advisories/GHSA-known', range: '<2.0.0', severity: 'moderate' }], nodes: [{ path: 'node_modules/parent/node_modules/glob', version: '1.0.0' }], severity: 'moderate' };
 const packages = { [finding.nodes[0].path]: { version: '1.0.0' } };
@@ -334,4 +334,33 @@ test('online audits explicitly cover standalone trees or every workspace plus th
       }
     });
   }
+});
+
+
+test('Git and lock manifest keys remain portable forward-slash paths', () => {
+  assert.equal(manifestPathForLock('package-lock.json', ''), 'package.json');
+  assert.equal(manifestPathForLock('package-lock.json', 'apps/web'), 'apps/web/package.json');
+  assert.equal(manifestPathForLock('functions/package-lock.json', ''), 'functions/package.json');
+});
+
+test('Windows npm shims resolve to a Node CLI invocation without a shell', () => {
+  for (const layout of ['global', 'local', 'adjacent']) {
+    const directory = mkdtempSync(join(tmpdir(), 'npm-launcher-test-'));
+    try {
+      const launcher = layout === 'local' ? join(directory, 'node_modules/.bin/npm.cmd') : join(directory, 'npm.cmd');
+      const cli = layout === 'global' ? join(directory, 'node_modules/npm/bin/npm-cli.js') : layout === 'local' ? join(directory, 'node_modules/npm/bin/npm-cli.js') : join(directory, 'npm-cli.js');
+      mkdirSync(dirname(launcher), { recursive: true }); mkdirSync(dirname(cli), { recursive: true });
+      writeFileSync(launcher, 'This shim must not execute'); writeFileSync(cli, 'console.log("fixture-cli")');
+      const invocation = npmInvocation('win32', launcher);
+      assert.equal(invocation.command, process.execPath);
+      assert.equal(execFileSync(invocation.command, [...invocation.prefix, '--version'], { encoding: 'utf8' }).trim(), 'fixture-cli');
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  }
+});
+
+test('the selected npm launcher executes on the actual host', () => {
+  const invocation = npmInvocation();
+  const version = execFileSync(invocation.command, [...invocation.prefix, '--version'], { encoding: 'utf8', timeout: 15_000 }).trim();
+  assert.match(version, /^\d+\.\d+\.\d+$/);
+  if (process.env.AUDIT_EXPECTED_NPM) assert.equal(version, process.env.AUDIT_EXPECTED_NPM);
 });

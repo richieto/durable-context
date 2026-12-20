@@ -15,7 +15,9 @@ verify alerting when creating a new clone.
 [Dependency security audit](../.github/workflows/dependency-audit.yml) runs daily
 at 05:18 UTC, on relevant PR/main changes, and manually.
 It has read-only repository permissions and does not deploy, commit or update
-project dependencies. Normal install/build/audit/deploy gates remain unchanged.
+project dependencies. PRs additionally validate the same runner on Windows;
+scheduled and production-main audits run on Linux. Normal install/build/audit/
+deploy gates remain unchanged.
 
 | Tree | Location | Coverage |
 | --- | --- | --- |

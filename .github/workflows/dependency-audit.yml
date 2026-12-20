@@ -88,7 +88,72 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: dependency-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          name: dependency-audit-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dependency-audit
+          if-no-files-found: warn
+          retention-days: 30
+
+  windows_validation:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - id: checkout
+        timeout-minutes: 3
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: node
+        timeout-minutes: 3
+        uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          check-latest: true
+      - id: policy_tests
+        timeout-minutes: 2
+        name: Test audit policy
+        run: node --test .github/scripts/dependency-audit.test.mjs
+      - id: audit
+        timeout-minutes: 16
+        name: Audit all dependency trees
+        run: node .github/scripts/dependency-audit.mjs
+        env:
+          AUDIT_OUTPUT_DIR: ${{ runner.temp }}/dependency-audit
+      - name: Retain incomplete audit evidence
+        timeout-minutes: 1
+        if: always()
+        run: |
+          node --input-type=module <<'NODE'
+          import { existsSync, mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          const output = process.env.AUDIT_OUTPUT_DIR;
+          const summary = join(output, 'summary.json');
+          const markdown = join(output, 'summary.md');
+          if (!existsSync(summary) || !existsSync(markdown)) {
+            mkdirSync(output, { recursive: true });
+            const message = `Audit incomplete: ${process.env.AUDIT_STEP_OUTCOMES}. No clean audit or baseline resolution is established.`;
+            const evidence = { checkedAt: new Date().toISOString(), dependencyFree: null, reports: [], errors: [message], unexpected: [], resolved: [] };
+            writeFileSync(join(output, 'incomplete-audit.json'), JSON.stringify(evidence, null, 2) + '\n');
+            if (!existsSync(summary)) writeFileSync(summary, JSON.stringify(evidence, null, 2) + '\n');
+            const text = `## Dependency security audit incomplete\n\n${message}\n`;
+            appendFileSync(markdown, text);
+            if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, text);
+            console.error(message);
+            process.exitCode = 1;
+          }
+          NODE
+        env:
+          AUDIT_OUTPUT_DIR: ${{ runner.temp }}/dependency-audit
+          AUDIT_STEP_OUTCOMES: checkout=${{ steps.checkout.outcome }}, node=${{ steps.node.outcome }}, npm=not-required, tests=${{ steps.policy_tests.outcome }}, audit=${{ steps.audit.outcome }}
+      - name: Upload audit evidence
+        timeout-minutes: 2
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-audit-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/dependency-audit
           if-no-files-found: warn
           retention-days: 30

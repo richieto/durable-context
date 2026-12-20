@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { resolve, dirname, join, isAbsolute } from 'node:path';
+import { resolve, dirname, join, isAbsolute, posix } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawnSync, execFileSync } from 'node:child_process';
@@ -118,8 +118,24 @@ export function cliVersionFrom(workflow) {
   return values[0][1];
 }
 
+export function manifestPathForLock(file, entry) {
+  return posix.join(posix.dirname(file), entry, 'package.json');
+}
+
+export function npmInvocation(platform = process.platform, launcher) {
+  if (platform !== 'win32') return { command: 'npm', prefix: [] };
+  const cmd = launcher ?? execFileSync('where.exe', ['npm.cmd'], { encoding: 'utf8', timeout: 10_000 }).trim().split(/\r?\n/)[0];
+  const candidates = [join(dirname(cmd), 'node_modules/npm/bin/npm-cli.js'), resolve(dirname(cmd), '../npm/bin/npm-cli.js'), join(dirname(cmd), 'npm-cli.js')];
+  const cli = candidates.find(existsSync);
+  ensure(cli, 'Cannot locate the selected npm CLI next to its Windows launcher');
+  // Invoke the selected JavaScript CLI through Node. Windows cannot exec a
+  // .cmd shim directly; no shell or command-string interpolation is needed.
+  return { command: process.execPath, prefix: [cli] };
+}
+
 function executeNpm(args, cwd) {
-  return spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', args, {
+  const invocation = npmInvocation();
+  return spawnSync(invocation.command, [...invocation.prefix, ...args], {
     cwd, encoding: 'utf8', timeout: args[0] === 'config' ? 15_000 : 120_000, maxBuffer: 20 * 1024 * 1024,
     env: { ...process.env, npm_config_update_notifier: 'false' },
   });
@@ -188,7 +204,7 @@ export function runAudit(root, output, npm = executeNpm) {
       ensure(Object.hasOwn(packages, ''), `Missing lockfile root manifest snapshot: ${file}`);
       for (const [entry, locked] of Object.entries(packages)) {
         if (entry.split('/').includes('node_modules')) continue;
-        const path = join(dirname(file), entry, 'package.json');
+        const path = manifestPathForLock(file, entry);
         const declared = manifests.find((manifest) => manifest.path === path);
         if (declared) verifyLockManifest(declared.manifest, locked, `${file} -> ${path}`);
         if (entry) workspaceManifests.push(path);
