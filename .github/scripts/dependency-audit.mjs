@@ -16,7 +16,7 @@ export function parseAudit({ status, stdout, error, signal }) {
   ensure(status === 0 || status === 1, `npm audit exited ${status}`);
   const report = JSON.parse(stdout);
   ensure(!report.error, `npm audit error: ${report.error?.code ?? report.error?.message}`);
-  ensure(report.metadata?.vulnerabilities && report.vulnerabilities && typeof report.vulnerabilities === 'object', 'Invalid npm audit report');
+  ensure(report.metadata?.vulnerabilities && report.vulnerabilities && typeof report.vulnerabilities === 'object' && !Array.isArray(report.vulnerabilities), 'Invalid npm audit report');
   const count = report.metadata.vulnerabilities.total;
   ensure(Number.isInteger(count) && count >= 0, 'Missing vulnerability total');
   let sum = 0;
@@ -166,6 +166,11 @@ export function manifestPathForLock(file, entry) {
 }
 
 export function npmInvocation(platform = process.platform, launcher) {
+  if (process.env.AUDIT_NPM_CLI && launcher === undefined) {
+    const cli = process.env.AUDIT_NPM_CLI;
+    ensure(isAbsolute(cli) && basename(cli) === 'npm-cli.js' && existsSync(cli), 'AUDIT_NPM_CLI must be an absolute npm-cli.js path');
+    return { command: process.execPath, prefix: [cli] };
+  }
   if (platform !== 'win32') return { command: 'npm', prefix: [] };
   const cmd = launcher ?? execFileSync('where.exe', ['npm.cmd'], { encoding: 'utf8', timeout: 10_000 }).trim().split(/\r?\n/)[0];
   const candidates = [join(dirname(cmd), 'node_modules/npm/bin/npm-cli.js'), resolve(dirname(cmd), '../npm/bin/npm-cli.js'), join(dirname(cmd), 'npm-cli.js')];
@@ -188,7 +193,7 @@ export function workspaceManifestsFor(root, manifest) {
   const patterns = Array.isArray(manifest.workspaces) ? manifest.workspaces : manifest.workspaces?.packages;
   if (!patterns?.length) return [];
   let cli;
-  if (process.platform === 'win32') cli = npmInvocation().prefix[0];
+  if (process.platform === 'win32' || process.env.AUDIT_NPM_CLI) cli = npmInvocation().prefix[0];
   else {
     const selected = (process.env.PATH ?? '').split(delimiter).map((directory) => join(directory, 'npm')).find((file) => {
       try { accessSync(file, constants.X_OK); return true; } catch { return false; }
@@ -241,7 +246,7 @@ export function runAudit(root, output, npm = executeNpm) {
   };
   const audit = (name, directory, mode, tooling = false) => {
     try {
-      const raw = npm(['audit', '--package-lock-only', '--json', '--include=prod', '--include=optional', '--include=peer', ...(mode === 'production' ? ['--omit=dev'] : ['--include=dev']), '--offline=false', ...scope(directory)], directory);
+      const raw = npm(['audit', '--package-lock-only', '--json', '--include=prod', '--include=optional', '--include=peer', ...(mode === 'production' ? ['--omit=dev'] : ['--include=dev']), '--offline=false', '--registry=https://registry.npmjs.org/', '--scope=', ...scope(directory)], directory);
       writeFileSync(join(output, `${name}-${mode}.json`), raw.stdout || '{}');
       const report = parseAudit(raw);
       const packages = json(join(directory, 'package-lock.json')).packages;
@@ -260,6 +265,10 @@ export function runAudit(root, output, npm = executeNpm) {
     ensure(reviewed && reviewed.schemaVersion === 1 && Array.isArray(reviewed.knownFindings) && typeof reviewed.tracker === 'string' && reviewed.tracker.length, 'Invalid reviewed baseline');
     evaluateFindings([], reviewed.knownFindings); // Validate before producing any audit results.
     baseline = reviewed; baselineValid = true;
+    ensure(typeof config.npmVersion === 'string' && /^\d+\.\d+\.\d+$/.test(config.npmVersion), 'An exact reviewed npmVersion is required');
+    const version = npm(['--version'], root);
+    ensure(version.status === 0 && !version.error && !version.signal && version.stdout.trim() === config.npmVersion, `Expected npm ${config.npmVersion}; select that pin or set AUDIT_NPM_CLI to its absolute npm-cli.js path`);
+    summary.npmVersion = config.npmVersion;
     const files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', 'package.json', '**/package.json', 'package-lock.json', '**/package-lock.json'], { cwd: root, encoding: 'utf8' }).split('\0').filter((file) => file && existsSync(join(root, file)));
     const unique = [...new Set(files)];
     const manifests = unique.filter((file) => file.endsWith('package.json')).map((path) => ({ path, manifest: json(join(root, path)) }));
@@ -290,7 +299,7 @@ export function runAudit(root, output, npm = executeNpm) {
           // npm's own graph/semver/workspace validation catches missing nodes and
           // mismatched versions that a matching manifest snapshot alone cannot.
           // Dry-run leaves node_modules untouched; scripts are explicitly off.
-          const check = npm(['ci', '--dry-run', '--ignore-scripts', '--no-audit', '--no-fund', '--json', '--include=prod', '--include=dev', '--include=optional', '--include=peer', ...(tree.directory === 'functions' ? ['--legacy-peer-deps=false'] : []), '--offline=false', ...scope(directory)], directory);
+          const check = npm(['ci', '--dry-run', '--ignore-scripts', '--no-audit', '--no-fund', '--json', '--include=prod', '--include=dev', '--include=optional', '--include=peer', ...(tree.directory === 'functions' ? ['--legacy-peer-deps=false'] : []), '--offline=false', '--registry=https://registry.npmjs.org/', '--scope=', ...scope(directory)], directory);
           writeFileSync(join(output, `${tree.name}-graph-check.log`), `${check.stdout ?? ''}${check.stderr ?? ''}`);
           ensure(check.status === 0 && !check.error && !check.signal, `Lock graph validation failed (${check.status}); see ${tree.name}-graph-check.log`);
         } catch (cause) { error(`${tree.name}/graph`, cause); continue; }
@@ -304,7 +313,7 @@ export function runAudit(root, output, npm = executeNpm) {
         const version = cliVersionFrom(readFileSync(join(root, config.deploymentCli.workflow), 'utf8'));
         directory = mkdtempSync(join(tmpdir(), 'deployment-cli-audit-'));
         writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: 'deployment-cli-audit', private: true, dependencies: { 'firebase-tools': version } }));
-        const install = npm(['install', '--ignore-scripts', '--no-audit', '--no-fund', '--offline=false', ...scope(directory)], directory);
+        const install = npm(['install', '--ignore-scripts', '--no-audit', '--no-fund', '--offline=false', '--registry=https://registry.npmjs.org/', '--scope=', ...scope(directory)], directory);
         writeFileSync(join(output, 'deployment-cli-install.log'), `${install.stdout ?? ''}${install.stderr ?? ''}`);
         ensure(install.status === 0 && !install.error && !install.signal, `Pinned deployment CLI inspection install failed (${install.status})`);
         summary.deploymentCliVersion = version;

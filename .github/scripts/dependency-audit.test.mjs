@@ -4,14 +4,20 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { parseAudit, findingsFrom, evaluateFindings, verifyCoverage, cliVersionFrom, verifyLockManifest, runAudit, verifyNpmScope, manifestPathForLock, npmInvocation, productionPaths, workspaceManifestsFor } from './dependency-audit.mjs';
+import { parseAudit, findingsFrom, evaluateFindings, verifyCoverage, cliVersionFrom, verifyLockManifest, runAudit as auditRunner, verifyNpmScope, manifestPathForLock, npmInvocation, productionPaths, workspaceManifestsFor } from './dependency-audit.mjs';
 
 const finding = { tree: 'root', mode: 'full', package: 'glob', advisories: [{ url: 'https://github.com/advisories/GHSA-known', range: '<2.0.0', severity: 'moderate' }], nodes: [{ path: 'node_modules/parent/node_modules/glob', version: '1.0.0' }], severity: 'moderate' };
 const packages = { [finding.nodes[0].path]: { version: '1.0.0' } };
 const counts = { info: 0, low: 0, moderate: 1, high: 0, critical: 0, total: 1 };
 const report = { metadata: { vulnerabilities: counts }, vulnerabilities: { glob: { severity: 'moderate', nodes: [finding.nodes[0].path], via: [{ url: finding.advisories[0].url, range: '<2.0.0', severity: 'moderate' }] } } };
 const root = { path: 'package.json', manifest: { name: 'root', private: true } };
-const config = { schemaVersion: 1, trees: [{ name: 'root', directory: '.' }] };
+const config = { schemaVersion: 1, npmVersion: '11.12.1', trees: [{ name: 'root', directory: '.' }] };
+
+function runAudit(root, output, npm) {
+  return auditRunner(root, output, (args, directory) => args[0] === '--version'
+    ? { status: 0, stdout: JSON.parse(readFileSync(join(root, '.github/dependency-audit.json'))).npmVersion }
+    : npm(args, directory));
+}
 
 test('known exact moderate findings remain visible without failing the audit', () => {
   const parsed = parseAudit({ status: 1, stdout: JSON.stringify(report) });
@@ -462,4 +468,44 @@ test('removing workspace membership from both snapshots cannot hide an independe
     assert.equal(called, false);
     assert.match(JSON.parse(readFileSync(join(output, 'summary.json'))).errors[0], /not covered.*packages\/removed/);
   });
+});
+
+
+test('an array cannot establish an empty vulnerability map', () => {
+  const malformed = JSON.parse(clean.stdout); malformed.vulnerabilities = [];
+  assert.throws(() => parseAudit({ status: 0, stdout: JSON.stringify(malformed) }), /Invalid npm audit report/);
+});
+
+test('every registry operation forces public advisory scope and online mode', () => {
+  fixture({}, (directory, output) => {
+    const calls = []; runAudit(directory, output, (args) => { calls.push(args); return clean; });
+    for (const args of calls.filter((args) => ['ci', 'audit', 'install'].includes(args[0]))) {
+      assert.ok(args.includes('--registry=https://registry.npmjs.org/'));
+      assert.ok(args.includes('--scope=')); assert.ok(args.includes('--offline=false'));
+    }
+  });
+});
+
+test('the actual audit transport must match the reviewed npm pin', () => {
+  fixture({}, (directory, output) => {
+    assert.equal(auditRunner(directory, output, () => ({ status: 0, stdout: '99.0.0' })), false);
+    const summary = JSON.parse(readFileSync(join(output, 'summary.json')));
+    assert.match(summary.errors[0], /Expected npm 11\.12\.1/); assert.deepEqual(summary.reports, []); assert.deepEqual(summary.resolved, []);
+  });
+});
+
+test('an explicit npm CLI path is executed through Node and validated', () => {
+  const previous = process.env.AUDIT_NPM_CLI;
+  const directory = mkdtempSync(join(tmpdir(), 'explicit-npm-cli-test-'));
+  try {
+    const cli = join(directory, 'npm-cli.js'); writeFileSync(cli, 'console.log("11.12.1")');
+    process.env.AUDIT_NPM_CLI = cli;
+    const invocation = npmInvocation();
+    assert.equal(invocation.command, process.execPath); assert.deepEqual(invocation.prefix, [cli]);
+    assert.equal(execFileSync(invocation.command, [...invocation.prefix, '--version'], { encoding: 'utf8' }).trim(), '11.12.1');
+    process.env.AUDIT_NPM_CLI = 'relative/npm-cli.js'; assert.throws(() => npmInvocation(), /absolute/);
+  } finally {
+    if (previous === undefined) delete process.env.AUDIT_NPM_CLI; else process.env.AUDIT_NPM_CLI = previous;
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

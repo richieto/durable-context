@@ -78,3 +78,19 @@ Repository settings were independently checked at `2026-12-20T10:00:04.583477+00
 (alerts enabled). Automatic security-update PRs remain disabled, preserving their
 existing setting. This is dated verification; recheck these separate GitHub
 settings when creating a clone or changing repository security policy.
+
+## Advisory source and npm selection
+
+Audit/graph commands explicitly select the public `https://registry.npmjs.org/`
+registry and an empty registry scope. Configured mirrors cannot substitute an
+incomplete advisory source. The actual executed npm must match `npmVersion` in
+`.github/dependency-audit.json` before coverage or baseline acceptance.
+
+For a shim that redirects to a different npm installation, set `AUDIT_NPM_CLI`
+to the absolute `npm-cli.js` for the reviewed pin. The runner invokes that file
+through Node without a shell and verifies its version. On Windows, for example:
+
+```powershell
+$env:AUDIT_NPM_CLI = Join-Path (npm prefix --global) 'node_modules/npm/bin/npm-cli.js'
+node .github/scripts/dependency-audit.mjs
+```
